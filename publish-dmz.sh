@@ -31,6 +31,14 @@ done
 # is a millisecond of mixed vintage.
 STAGE="$DEST_DIR/.incoming"
 
+# Never ride a shared ssh ControlMaster. A user-wide `ControlMaster auto` lets
+# whatever ssh'd to the same host last own the connection, and when that owner
+# is a systemd oneshot, its master is killed with the unit's cgroup the moment
+# the unit finishes — taking any session riding it down with exit 255 and no
+# message (mux clients report that only at debug level). ControlPath=none gives
+# each call its own connection; BatchMode keeps an unattended run from prompting.
+ssh() { command ssh -o ControlPath=none -o BatchMode=yes "$@"; }
+
 ssh "$DEST_HOST" "rm -rf '$STAGE' && mkdir -p '$STAGE'"
 tar -C "$OUT" -czf - "${FILES[@]}" | ssh "$DEST_HOST" "tar -C '$STAGE' -xzf -"
 # 0640 against a setgid directory owned by the web server's group: the server
