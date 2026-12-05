@@ -6,7 +6,10 @@
 # step after the split is shared and cannot drift between the two.
 ARG TARGETARCH
 
-FROM ghcr.io/puppeteer/puppeteer:latest AS chrome-amd64
+# Pinned to the puppeteer version in package.json, so the bundled Chrome is the
+# one that puppeteer release drives, and a rebuild with no repo change cannot
+# jump Chrome. Bump the tag together with puppeteer.
+FROM ghcr.io/puppeteer/puppeteer:25.16.0 AS chrome-amd64
 # The base image bundles Chrome under a version-stamped dir that bumps whenever
 # the base advances (148 -> 149 -> ...). Hardcoding that version path is fragile
 # and silently breaks the launch on the next base bump. Resolve whatever Chrome
