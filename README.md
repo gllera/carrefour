@@ -69,7 +69,7 @@ node scrape.js https://www.carrefour.es/.../g lacteos
 
 `discountText` (p. ej. `-23%`) se calcula a partir de `originalPrice` y `price`: las fichas ya no muestran esa etiqueta.
 
-El payload lleva además un bloque `health`: productos reunidos, campañas, listados del hub y páginas intentados y fallidos, reintentos, bloqueos, la verificación de tienda (verificados, ocultos, sin respuesta concluyente) y si el scrape está `complete`. Cada campaña del resumen lleva `pages`, y `failedPages` (con `lostPages`) o `capped` cuando aplica.
+El payload lleva además un bloque `health`: productos reunidos, campañas, listados del hub y páginas intentados y fallidos, reintentos, bloqueos, la verificación de tienda (verificados, ocultos, sin respuesta concluyente) y si el scrape está `complete`. Cada campaña del resumen lleva `pages`, y `failedPages` (con `lostPages`) o `capped` cuando aplica. Una campaña cuyo enlace ya no existe (carrefour.es lo redirige a una página sin listado, normalmente la portada de ofertas) se marca `gone` con la ruta de destino: no es un fallo ni se reintenta, y `health.campaigns.gone` las cuenta. Una redirección a mitad de un listado sí cuenta como página fallida.
 
 ### Salida para IA (`products.ai.json`, esquema `carrefour-ai/2`)
 

@@ -356,15 +356,39 @@ async function navigate(page, url, ready, { waitUntil = 'networkidle2' } = {}) {
   }
 }
 
+// The path a navigation ended on, when it is not the path that was asked for
+// (query strings such as `?offset=` don't count); otherwise null.
+function redirectedAway(requested, landed) {
+  const path = (u) => { try { return new URL(u).pathname.replace(/\/+$/, ''); } catch { return null; } };
+  const want = path(requested);
+  const got = path(landed);
+  return want && got && want !== got ? got : null;
+}
+
 // Loads one listing page. Returns `{ empty }`: true when the listing rendered
 // with no products at all (see waitForListing). An empty read is never taken on
 // one look, since a slow render reads the same: a page the listing's stated
 // total says has cards (`expectCards`) is retried and then fails with
 // `emptyBeforeTotal`, and an empty first page is reloaded once to confirm it.
 // (Two promo categories really are empty every day.)
-async function loadPage(page, url, { expectCards = false } = {}) {
+//
+// `{ gone }`, only with `allowGone` (a listing's first page): the URL
+// redirected to a page with no listing at all, which is how carrefour.es
+// answers a dead campaign link (2026-12: it lands on the offers hub). That is
+// a campaign that no longer exists, not a page that failed to load, so it is
+// neither retried nor counted as lost. Later pages never take this path: a
+// redirect mid-listing stays a failed page, never a silent early stop.
+async function loadPage(page, url, { expectCards = false, allowGone = false } = {}) {
   return navigate(page, url, async (_, attempt) => {
-    if (await waitForListing(page)) {
+    let empty;
+    try {
+      empty = await waitForListing(page);
+    } catch (e) {
+      const landed = allowGone ? redirectedAway(url, page.url()) : null;
+      if (landed) return { empty: true, gone: landed };
+      throw e;
+    }
+    if (empty) {
       if (expectCards) {
         throw Object.assign(new Error('read empty before the listing\'s stated total'), { emptyBeforeTotal: true });
       }
@@ -681,7 +705,12 @@ async function scrapeListing(page, baseUrl, ingest, workerId = '') {
   const tag = workerId ? `[w${workerId}]` : '';
   const campaign = baseUrl.split('/')[4] || baseUrl;
   console.log(`\n${tag}=== ${campaign}`);
-  if ((await loadPage(page, buildPageUrl(baseUrl, 0))).empty) {
+  const first = await loadPage(page, buildPageUrl(baseUrl, 0), { allowGone: true });
+  if (first.gone) {
+    console.log(`${tag}  ${campaign}: gone (redirects to ${first.gone}, which has no listing)`);
+    return { url: baseUrl, total: 0, collected: 0, pages: 1, empty: true, gone: first.gone };
+  }
+  if (first.empty) {
     console.log(`${tag}  ${campaign}: no offers right now (empty listing)`);
     return { url: baseUrl, total: 0, collected: 0, pages: 1, empty: true };
   }
@@ -1100,7 +1129,7 @@ if (require.main === module) (async () => {
         failed: hubListings.filter((c) => c.error).length,
         empty: hubListings.filter((c) => c.empty).length,
       },
-      campaigns: { attempted: summaries.length, failed: failedCampaigns },
+      campaigns: { attempted: summaries.length, failed: failedCampaigns, gone: summaries.filter((c) => c.gone).length },
       pages: { attempted: summaries.reduce((n, c) => n + (c.pages || 0), 0), failed: failedPages },
       retries: runStats.retries,
       blocked: runStats.blocked,
@@ -1179,4 +1208,4 @@ if (require.main === module) (async () => {
   process.exit(1);
 });
 
-module.exports = { renderHtml, assessHealth, verifyAccessibility, escapeHtml, httpsUrl, safeColor };
+module.exports = { renderHtml, assessHealth, verifyAccessibility, scrapeListing, escapeHtml, httpsUrl, safeColor };
