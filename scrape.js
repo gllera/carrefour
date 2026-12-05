@@ -14,6 +14,17 @@
 //   SCRAPE_WORKERS=N   concurrent campaign workers in hub mode (default 3)
 //   SCRAPE_FORCE=1     re-scrape even if today's result is already cached
 //   OUT_DIR=dir        where outputs (and the same-day cache) live (default cwd)
+//   SCRAPE_MAX_FAILED_SHARE=0.05  share of campaigns, or of listing pages, a run
+//                      may lose and still publish (see assessHealth)
+//   SCRAPE_MAX_HIDDEN_SHARE=0.6   share of products the store check may hide
+//                      before the check itself is distrusted (see assessHealth)
+//   SCRAPE_MAX_UNVERIFIED_SHARE=0.2  share of store checks that may come back
+//                      inconclusive (see assessHealth)
+//
+// Exit status: 0 only when the outputs were written (or today's are reused from
+// the cache). A scrape that loses more than those limits, or that carrefour.es
+// keeps blocking, exits 1 with a single `fatal: <why>` line last and writes
+// nothing, so run.sh never publishes it. A signal exits 128+n at once.
 //
 // Hub mode (URL ends in /c): discovers every /g campaign and scrapes them in
 // parallel. Single mode (/g): walks one listing.
@@ -46,8 +57,14 @@ const SEL_CARD = '.product-card-list__item';
 // positive signal that the page finished rendering and simply has nothing.
 const SEL_EMPTY_LIST = '.product-list';
 const PAGE_SIZE = 24;
-// Assumed page count when a listing shows no total (observed grids cap at ~40
-// pages; the walk stops early anyway on the first empty page).
+// carrefour.es never lists past 42 pages × 24 = 1008 results. A bigger listing
+// still reports "de 1008 productos" (its facet counts add up to more), and
+// Cloudflare answers a listing request at offset >= 1008 with a 403 block page.
+// So a total of 1008 means truncated, not complete, and the walk must never ask
+// for a page past it.
+const MAX_LISTING_RESULTS = 1008;
+// Assumed page count when a listing shows no total (the walk stops early anyway
+// on the first empty page, and never goes past MAX_LISTING_RESULTS).
 const FALLBACK_MAX_PAGES = 27;
 const NAV_TIMEOUT_MS = 90_000;
 const SELECTOR_TIMEOUT_MS = 30_000;
@@ -59,6 +76,17 @@ const EMPTY_CONFIRM_MS = 8_000;
 const POLITE_DELAY_MS = 800;
 const POLITE_JITTER_MS = 600;
 const RATE_LIMIT_BACKOFF_MS = 15_000;
+// Cloudflare's answer to a client it distrusts: a 403 (or a 503 challenge) whose
+// page is the "Just a moment..." / "Attention Required! | Cloudflare"
+// interstitial. Every worker backs off for BLOCK_BACKOFF_MS, and once
+// MAX_CONSECUTIVE_BLOCKS responses in a row (across all workers) are blocked —
+// two rounds of the default 3 workers, so the block outlived a back-off — the
+// run aborts. 2026-10-08 instead retried ~960 times into 403s for 45 minutes
+// and published with 321 of its 772 pages missing. No other day since
+// 2026-10-07 saw a 403.
+const BLOCK_BACKOFF_MS = 60_000;
+const MAX_CONSECUTIVE_BLOCKS = 6;
+const BLOCK_TITLE_RE = /^\s*(just a moment|attention required)/i;
 const WORKER_STAGGER_MS = 1500;
 const DEFAULT_WORKERS = 3;
 const VERIFY_CONCURRENCY = 10;
@@ -69,6 +97,51 @@ const OTHER_CATEGORY = 'Otros';
 const ENV_WORKERS = parseInt(process.env.SCRAPE_WORKERS, 10);
 const ENV_FORCE = process.env.SCRAPE_FORCE === '1';
 const OUT_DIR = process.env.OUT_DIR || process.cwd();
+const envShare = (name, fallback) => {
+  const v = parseFloat(process.env[name]);
+  return v >= 0 && v <= 1 ? v : fallback;
+};
+// How much a run may lose and still publish. Calibrated on every daily run from
+// 2026-10-07 to 2026-12-04 (journal):
+// - Campaigns and listing pages (a campaign lost on page 1 counts as one lost
+//   page): a normal day loses at most 2 campaigns (worst share 0.7 %, 1 of
+//   147) and no page; the two broken days lost 41.6 % of their pages
+//   (2026-10-08, HTTP 403) and 61.8 % of their campaigns (2026-10-27, HTTP 503
+//   and render timeouts). 5 % sits near the geometric mean of 0.7 % and
+//   41.6 %, about 7x clear of each.
+// - Hub listings (pass 1 `/g` campaigns and pass 2 promo categories, ~13-20 a
+//   day) hold most of the offers but are drowned out in the campaign share by
+//   the hundreds of small badge `/s` campaigns, so they are judged on their
+//   own. The only one lost on a normal day was a single dead link
+//   (`ofertashaloween26/g`, linked after Halloween, never rendering a listing)
+//   on 4 days; 2 were lost only on 2026-10-27. So one lost hub listing marks
+//   the run incomplete, and a second fails it. Exactly 2 hub listings (the
+//   mascotas and parafarmacia promo categories) read empty every day, at most
+//   15 % of them; more than a third reading empty means the page layout
+//   changed under the scraper, not that the offers ran out.
+// - Products: the fewest a day collected was 2,692 (2026-10-14). A floor of
+//   1,000 (hub mode; 1 for a single listing) sits well under any day seen,
+//   yet catches a scrape that reads (nearly) every listing as empty, which is
+//   what a renamed card selector looks like.
+// The store check hid 20-36 % of products every day in that window. A
+// site-wide redirect (maintenance or consent page) lands every check off /p
+// and hides ~100 %, so 60 % leaves room for a real assortment change and
+// still catches that. It is judged only over a hub-sized sample: one small
+// campaign can genuinely be mostly off one store's shelves (the smallest daily
+// run in the window checked 2,692 products).
+// An inconclusive store check (no answer, non-200, a block) leaves its product
+// shown. A quarter of products is normally hidden, so with 20 % unverified
+// about 5 % of the published cards could be dead links: past that, the page is
+// closer to the unfiltered national catalogue than to the store's offers.
+const HEALTH_LIMITS = {
+  maxFailedShare: envShare('SCRAPE_MAX_FAILED_SHARE', 0.05),
+  maxFailedHubListings: 1,
+  maxEmptyHubShare: 1 / 3,
+  minProductsHub: 1000,
+  maxHiddenShare: envShare('SCRAPE_MAX_HIDDEN_SHARE', 0.6),
+  hiddenMinSample: 500,
+  maxUnverifiedShare: envShare('SCRAPE_MAX_UNVERIFIED_SHARE', 0.2),
+};
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const politeGap = () => sleep(POLITE_DELAY_MS + Math.floor(Math.random() * POLITE_JITTER_MS));
@@ -79,6 +152,17 @@ const awaitCoolDown = () => sleep(Math.max(0, coolDownUntil - Date.now()));
 const tripCoolDown = (ms = RATE_LIMIT_BACKOFF_MS) => {
   coolDownUntil = Math.max(coolDownUntil, Date.now() + ms);
 };
+
+// An error that ends the whole run rather than one page or campaign: a
+// persistent block (see navigate) or a scrape too incomplete to publish (see
+// assessHealth). Every per-page and per-campaign catch rethrows it.
+class FatalScrapeError extends Error {}
+// Set once the run is aborting, so every worker stops at its next page load.
+let fatalError = null;
+// Blocked responses since the last unblocked one, across all workers.
+let consecutiveBlocks = 0;
+// Run-wide counters for the health block in products.json.
+const runStats = { retries: 0, blocked: 0 };
 
 // Carrefour listing URLs end in a kind marker: /c hub-category, /g campaign,
 // /s promo campaign. One tolerant tail test so the checks can't drift apart.
@@ -130,10 +214,18 @@ async function extractProducts(page) {
       if (!h) return null;
       try { return new URL(h, origin).toString(); } catch { return h; }
     };
+    // Spanish notation: "." groups thousands, "," marks decimals, so
+    // "2.463,33 €/kg" → 2463.33, "0,99 €" → 0.99, "12 €" → 12. With no comma,
+    // only a dot followed by groups of exactly three digits is a thousands
+    // separator ("1.250" → 1250); otherwise it is a decimal point ("1.99").
     const parsePrice = (s) => {
-      if (!s) return null;
-      const m = s.replace(/\s/g, '').match(/(\d+[.,]?\d*)/);
-      return m ? parseFloat(m[1].replace(',', '.')) : null;
+      const m = s && String(s).replace(/\s/g, '').match(/\d[\d.,]*/);
+      if (!m) return null;
+      let n = m[0].replace(/[.,]+$/, '');
+      if (n.includes(',')) n = n.replace(/\./g, '').replace(',', '.');
+      else if (/^\d{1,3}(\.\d{3})+$/.test(n)) n = n.replace(/\./g, '');
+      const v = parseFloat(n);
+      return Number.isFinite(v) ? v : null;
     };
     const txt = (el, sel) => el.querySelector(sel)?.innerText.trim() ?? null;
     const attr = (el, sel, n) => el.querySelector(sel)?.getAttribute(n) ?? null;
@@ -154,6 +246,8 @@ async function extractProducts(page) {
       const strikeText = li.querySelector('.product-card__price--strikethrough, .product-card__previous-price, [class*="strikethrough"]:not([class*="container"])')?.innerText.trim() ?? null;
       const ppuText = txt(li, '.product-card__price-per-unit');
       const badgeTitle = badge?.getAttribute('title') ?? badge?.innerText.trim() ?? null;
+      const price = parsePrice(priceText);
+      const originalPrice = parsePrice(strikeText);
 
       return {
         position: idx,
@@ -167,15 +261,20 @@ async function extractProducts(page) {
         imageUrl: img ? (img.getAttribute('data-src') || img.getAttribute('src')) : null,
         imageAlt: img?.getAttribute('alt') ?? null,
         priceText,
-        price: parsePrice(priceText),
+        price,
         originalPriceText: strikeText,
-        originalPrice: parsePrice(strikeText),
+        originalPrice,
         pricePerUnitText: ppuText,
         pricePerUnit: parsePrice(ppuText),
         pricePerUnitAttr: parent?.getAttribute('app_price_per_unit') ?? null,
         catalog: parent?.getAttribute('catalog') ?? null,
         documentType: parent?.getAttribute('document_type') ?? null,
-        discountText: li.querySelector('[class*="discount"], [class*="Discount"]')?.innerText.trim() ?? null,
+        // The cards no longer print a "-N%" label (checked 2026-12: a reduced
+        // card carries only the struck-through and current prices), so the
+        // label is derived from those two instead of read off the page.
+        discountText: price > 0 && originalPrice > price
+          ? `-${Math.round((1 - price / originalPrice) * 100)}%`
+          : null,
         promo: badgeTitle ? {
           title: badgeTitle,
           color: badge?.getAttribute('style')?.match(/background-color\s*:\s*([^;]+)/i)?.[1].trim() ?? null,
@@ -207,36 +306,97 @@ async function waitForListing(page) {
   return (await page.$(SEL_CARD)) === null;
 }
 
-// Loads one listing page, retrying transient failures. Returns `{ empty }` —
-// true when the listing rendered with no products at all (see waitForListing).
-async function loadPage(page, url) {
-  for (let attempt = 1; attempt <= RETRIES_PER_PAGE; attempt++) {
+// Opens `url`, retrying transient failures, then hands the page to
+// `ready(page, attempt)`, whose result it returns; a throw from `ready` (a
+// listing that never rendered) is retried too. Every page the scraper opens
+// goes through here, so all of them share the cool-down and the block detection.
+async function navigate(page, url, ready, { waitUntil = 'networkidle2' } = {}) {
+  for (let attempt = 1; ; attempt++) {
     try {
+      if (fatalError) throw fatalError;
       await awaitCoolDown();
-      const resp = await page.goto(url, { waitUntil: 'networkidle2', timeout: NAV_TIMEOUT_MS });
+      if (fatalError) throw fatalError;
+      const resp = await page.goto(url, { waitUntil, timeout: NAV_TIMEOUT_MS });
       const status = resp?.status() ?? 0;
-      // Server-side trouble (rate limit, 5xx) — trip a shared cool-down so
-      // every worker pauses, then retry. Client-side 4xx are not retried.
+      // Blocked (see BLOCK_BACKOFF_MS): back every worker off for longer than
+      // a rate limit, retry after it, and abort the run once the block
+      // persists rather than keep hammering Cloudflare.
+      const title = await page.title().catch(() => '');
+      if (status === 403 || resp?.headers()['cf-mitigated'] === 'challenge' || BLOCK_TITLE_RE.test(title)) {
+        runStats.blocked++;
+        consecutiveBlocks++;
+        tripCoolDown(BLOCK_BACKOFF_MS);
+        const what = `HTTP ${status}${title ? ` "${title.trim().slice(0, 60)}"` : ''}`;
+        if (consecutiveBlocks >= MAX_CONSECUTIVE_BLOCKS) {
+          fatalError ??= new FatalScrapeError(`blocked by carrefour.es: ${consecutiveBlocks} blocked responses in a row (last: ${what}), aborting instead of retrying into the block`);
+          throw fatalError;
+        }
+        console.error(`  ${what}: blocked (${consecutiveBlocks}/${MAX_CONSECUTIVE_BLOCKS} in a row), cool-down ${BLOCK_BACKOFF_MS}ms`);
+        throw new Error(`blocked (${what})`);
+      }
+      consecutiveBlocks = 0;
+      // Server-side trouble (rate limit, 5xx): trip a shared cool-down so
+      // every worker pauses, then retry.
       if (status === 429 || (status >= 500 && status < 600)) {
-        console.error(`  HTTP ${status} — cool-down ${RATE_LIMIT_BACKOFF_MS}ms`);
+        console.error(`  HTTP ${status}, cool-down ${RATE_LIMIT_BACKOFF_MS}ms`);
         tripCoolDown();
         throw new Error(`HTTP ${status}`);
       }
-      if (!status || status >= 400) throw new Error(`HTTP ${status}`);
-      if (await waitForListing(page)) return { empty: true };
-      await autoScroll(page);
-      await sleep(300 + Math.floor(Math.random() * 400));
-      return { empty: false };
+      if (!status) throw new Error('no HTTP response');
+      // Any other 4xx (404, 410: the listing is gone) is not retried.
+      if (status >= 400) throw Object.assign(new Error(`HTTP ${status}`), { noRetry: true });
+      return await ready(page, attempt);
     } catch (e) {
+      if (e instanceof FatalScrapeError) throw e;
       console.error(`  attempt ${attempt} failed: ${e.message}`);
-      if (attempt === RETRIES_PER_PAGE) throw e;
+      if (e.noRetry || attempt >= RETRIES_PER_PAGE) throw e;
+      runStats.retries++;
       await sleep((1500 + Math.floor(Math.random() * 1500)) * attempt);
     }
   }
 }
 
-const escapeHtml = (s) => s == null ? '' : String(s).replace(/[&<>"]/g,
-  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// Loads one listing page. Returns `{ empty }`: true when the listing rendered
+// with no products at all (see waitForListing). An empty read is never taken on
+// one look, since a slow render reads the same: a page the listing's stated
+// total says has cards (`expectCards`) is retried and then fails with
+// `emptyBeforeTotal`, and an empty first page is reloaded once to confirm it.
+// (Two promo categories really are empty every day.)
+async function loadPage(page, url, { expectCards = false } = {}) {
+  return navigate(page, url, async (_, attempt) => {
+    if (await waitForListing(page)) {
+      if (expectCards) {
+        throw Object.assign(new Error('read empty before the listing\'s stated total'), { emptyBeforeTotal: true });
+      }
+      if (attempt === 1) throw new Error('read empty, reloading once to confirm');
+      return { empty: true };
+    }
+    await autoScroll(page);
+    await sleep(300 + Math.floor(Math.random() * 400));
+    return { empty: false };
+  });
+}
+
+// Every string in the page comes from a third-party site, so all of it is
+// escaped, links and images must be https:, and a promo colour must be plain
+// hex or rgb()/rgba(). renderHtml also injects these three into the page's own
+// script (by source, like stripAccents), so the browser applies the same rules.
+const escapeHtml = (s) => s == null ? '' : String(s).replace(/[&<>"']/g,
+  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// The URL normalized, if it is absolute https:; otherwise null (a scraped
+// `javascript:` or `data:` link never reaches an href or src).
+const httpsUrl = (u) => {
+  try {
+    const x = new URL(String(u ?? ''));
+    return x.protocol === 'https:' ? x.href : null;
+  } catch { return null; }
+};
+const safeColor = (c) => {
+  const s = String(c ?? '').trim();
+  const hex = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+  const rgb = /^rgba?\(\s*\d{1,3}%?\s*,\s*\d{1,3}%?\s*,\s*\d{1,3}%?\s*(?:,\s*(?:0|1|0?\.\d+|\d{1,3}%)\s*)?\)$/i;
+  return hex.test(s) || rgb.test(s) ? s : null;
+};
 
 // Self-contained, searchable HTML page. Products are inlined as JSON so
 // filtering/sorting runs entirely in the browser — works offline.
@@ -246,10 +406,16 @@ function renderHtml(payload, outPath) {
   const products = all.filter(isVisible);
   const hiddenCount = all.length - products.length;
   const brands = new Set(products.map((p) => p.brand).filter(Boolean));
-  const prices = products.map((p) => p.price).filter((v) => v != null);
+  const prices = products.map((p) => p.price).filter(Number.isFinite);
   const priceMin = prices.length ? Math.min(...prices) : 0;
   const priceMax = prices.length ? Math.max(...prices) : 0;
   const hiddenNote = hiddenCount ? ` · <strong>${hiddenCount}</strong> no disponibles ocultos` : '';
+  // A run that lost a few pages or campaigns (under HEALTH_LIMITS) still
+  // publishes, but says so.
+  const h = payload.health;
+  const lossNote = h && h.complete === false
+    ? ` · <strong class="warn">incompleto: ${Number(h.pages?.failed) || 0} páginas / ${Number(h.campaigns?.failed) || 0} campañas fallidas</strong>`
+    : '';
   // Human date for the header ("12 jul 2026, 23:16"); raw ISO kept in a title tooltip.
   const updatedAt = new Intl.DateTimeFormat('es-ES', {
     dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Madrid',
@@ -277,6 +443,7 @@ function renderHtml(payload, outPath) {
   header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid #e5e7eb; padding: 14px 24px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
   header h1 { margin: 0; font-size: 18px; color: var(--accent); }
   header .meta { color: var(--muted); font-size: 13px; }
+  header .meta .warn { color: #b45309; }
   .controls { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .controls input, .controls select { border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 10px; font-size: 13px; background: #fff; }
   .controls input:focus, .controls select:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -308,7 +475,7 @@ function renderHtml(payload, outPath) {
 <body>
 <header>
   <h1>Carrefour · ofertas</h1>
-  <span class="meta">${products.length} productos · ${brands.size} marcas · ${eur(priceMin)} – ${eur(priceMax)}${hiddenNote} · <span title="${escapeHtml(payload.scrapedAt)}">Actualizado ${escapeHtml(updatedAt)}</span></span>
+  <span class="meta">${products.length} productos · ${brands.size} marcas · ${eur(priceMin)} – ${eur(priceMax)}${hiddenNote}${lossNote} · <span title="${escapeHtml(payload.scrapedAt)}">Actualizado ${escapeHtml(updatedAt)}</span></span>
   <div class="controls">
     <input id="q" type="search" placeholder="Buscar producto, marca…" autocomplete="off">
     <select id="brand"><option value="">Todas las marcas</option></select>
@@ -329,7 +496,7 @@ function renderHtml(payload, outPath) {
 </main>
 <footer>
   Datos obtenidos de
-  <a href="${escapeHtml(payload.sourceUrl)}" target="_blank" rel="noopener">carrefour.es</a>
+  <a href="${escapeHtml(httpsUrl(payload.sourceUrl) || '#')}" target="_blank" rel="noopener">carrefour.es</a>
 </footer>
 <script id="data" type="application/json">${dataJson}</script>
 <script>
@@ -350,24 +517,31 @@ function renderHtml(payload, outPath) {
     }
   }
 
-  const fmt = (v) => v == null ? '' : v.toFixed(2).replace('.', ',') + ' €';
+  const fmt = (v) => Number.isFinite(v) ? v.toFixed(2).replace('.', ',') + ' €' : '';
   // Same normalizer the scraper uses for category tagging (interpolated at
   // render time so client search can't drift from it).
   const norm = ${stripAccents.toString()};
   const OTROS = ${JSON.stringify(OTHER_CATEGORY)};
+  // The scraper's own output rules (see escapeHtml), by source: everything
+  // below lands in innerHTML, so every value passes through one of them.
+  const esc = ${escapeHtml.toString()};
+  const httpsUrl = ${httpsUrl.toString()};
+  const safeColor = ${safeColor.toString()};
 
   function renderCard(p) {
     const promoTitle = p.promo?.title;
-    return \`<a class="card" href="\${p.url || '#'}" target="_blank" rel="noopener">
+    const img = httpsUrl(p.imageUrl);
+    const color = safeColor(p.promo?.color);
+    return \`<a class="card" href="\${esc(httpsUrl(p.url) || '#')}" target="_blank" rel="noopener">
       <div class="imgwrap">
-        \${p.imageUrl ? \`<img loading="lazy" src="\${p.imageUrl}" alt="">\` : ''}
-        \${promoTitle ? \`<span class="badge"\${p.promo?.color ? \` style="background:\${p.promo.color}"\` : ''}>\${promoTitle}</span>\` : ''}
+        \${img ? \`<img loading="lazy" src="\${esc(img)}" alt="">\` : ''}
+        \${promoTitle ? \`<span class="badge"\${color ? \` style="background:\${esc(color)}"\` : ''}>\${esc(promoTitle)}</span>\` : ''}
       </div>
       <div class="body">
-        <div class="brand">\${p.brand || ''}</div>
-        <div class="name">\${p.name || ''}</div>
-        <div class="price">\${fmt(p.price)}</div>
-        \${p.pricePerUnitText ? \`<div class="ppu">\${p.pricePerUnitText}</div>\` : ''}
+        <div class="brand">\${esc(p.brand)}</div>
+        <div class="name">\${esc(p.name)}</div>
+        <div class="price">\${esc(fmt(p.price))}</div>
+        \${p.pricePerUnitText ? \`<div class="ppu">\${esc(p.pricePerUnitText)}</div>\` : ''}
       </div>
     </a>\`;
   }
@@ -400,9 +574,9 @@ function renderHtml(payload, outPath) {
       grid.innerHTML = names.map((name) => {
         const items = groups.get(name);
         const col = collapsed.has(name);
-        return \`<section class="group\${col ? ' collapsed' : ''}" data-cat="\${name}">\`
+        return \`<section class="group\${col ? ' collapsed' : ''}" data-cat="\${esc(name)}">\`
           + \`<button class="group-title" type="button" aria-expanded="\${!col}">\`
-          + \`<span class="caret">▸</span><span>\${name}</span> <span class="n">(\${items.length})</span></button>\`
+          + \`<span class="caret">▸</span><span>\${esc(name)}</span> <span class="n">(\${items.length})</span></button>\`
           + \`<div class="grid">\${items.map(renderCard).join('')}</div>\`
           + \`</section>\`;
       }).join('');
@@ -462,29 +636,78 @@ function toCsv(rows) {
   return lines.join('\n');
 }
 
+// Why a finished run must not be published, as a list of reasons (empty: fine
+// to publish). Pure, so the limits can be replayed against past runs.
+//   health: { products?: { collected, min }, hubListings?: { attempted, failed, empty },
+//             campaigns: { attempted, failed }, pages: { attempted, failed },
+//             verify?: { checked, hidden, inconclusive } }
+// A campaign lost on its first page counts as one lost page too; a listing
+// that reads empty before its stated total counts every page it then skips.
+// See HEALTH_LIMITS for where each limit comes from.
+function assessHealth(health, limits = HEALTH_LIMITS) {
+  const pct = (x) => `${(x * 100).toFixed(1)} %`;
+  const problems = [];
+  const over = (failed, attempted, limit, what) => {
+    if (attempted > 0 && failed / attempted > limit) {
+      problems.push(`${failed}/${attempted} ${what} (${pct(failed / attempted)} > ${pct(limit)})`);
+    }
+  };
+  const p = health.products;
+  if (p && p.collected < p.min) {
+    problems.push(`only ${p.collected} products collected (fewer than ${p.min}: listings reading empty?)`);
+  }
+  const hub = health.hubListings;
+  if (hub && hub.failed > limits.maxFailedHubListings) {
+    problems.push(`${hub.failed}/${hub.attempted} hub listings (/g campaigns, promo categories) failed (more than ${limits.maxFailedHubListings})`);
+  }
+  if (hub) over(hub.empty || 0, hub.attempted, limits.maxEmptyHubShare, 'hub listings read empty (a changed page layout?)');
+  over(health.campaigns.failed, health.campaigns.attempted, limits.maxFailedShare, 'campaigns failed');
+  over(health.pages.failed, health.pages.attempted, limits.maxFailedShare, 'listing pages failed');
+  const v = health.verify;
+  if (v && v.checked >= limits.hiddenMinSample) {
+    over(v.hidden, v.checked, limits.maxHiddenShare, 'products hidden by the store check, which is implausible (a site-wide redirect?)');
+  }
+  if (v) {
+    over(v.inconclusive || 0, v.checked, limits.maxUnverifiedShare, 'store checks inconclusive, so the page would show products the store lacks');
+  }
+  return problems;
+}
+
 // Walks one listing page-by-page, feeding products to `ingest`. Pages within a
 // campaign are walked sequentially — same shape as a real shopper paginating.
+// The summary counts the pages accounted for (`pages`) and lists the ones lost
+// (`failedPages`; an entry with `lostPages` stands for that many pages).
 async function scrapeListing(page, baseUrl, ingest, workerId = '') {
   const tag = workerId ? `[w${workerId}]` : '';
   const campaign = baseUrl.split('/')[4] || baseUrl;
   console.log(`\n${tag}=== ${campaign}`);
   if ((await loadPage(page, buildPageUrl(baseUrl, 0))).empty) {
     console.log(`${tag}  ${campaign}: no offers right now (empty listing)`);
-    return { url: baseUrl, total: 0, collected: 0, empty: true };
+    return { url: baseUrl, total: 0, collected: 0, pages: 1, empty: true };
   }
   const meta = await readPageMeta(page);
   const pageSize = meta.pageSize || meta.cardCount || PAGE_SIZE;
-  const total = meta.total || (meta.cardCount * FALLBACK_MAX_PAGES);
+  // Clamped so that no page request reaches the site's result cap.
+  const total = Math.min(meta.total || (meta.cardCount * FALLBACK_MAX_PAGES), MAX_LISTING_RESULTS);
+  const capped = meta.total >= MAX_LISTING_RESULTS;
   const totalPages = Math.ceil(total / pageSize);
-  console.log(`${tag}  ${campaign}: ${total} products / ${totalPages} pages`);
+  console.log(`${tag}  ${campaign}: ${total} products / ${totalPages} pages${capped ? ' (CAPPED: the site lists no more; the rest is unreachable by paging)' : ''}`);
 
   const firstPage = await extractProducts(page);
   ingest(firstPage, 1, baseUrl);
   let collected = firstPage.length;
+  let pages = 1;
+  const failedPages = [];
 
+  // With a stated total, every page up to it must have cards; reading one
+  // empty is a loss (no normal day since 2026-10-07 stopped short of a stated
+  // total). Without one (an assumed FALLBACK_MAX_PAGES), an empty page is
+  // simply where the listing ends.
+  const expectCards = Boolean(meta.total);
   for (let pageNumber = 2; pageNumber <= totalPages; pageNumber++) {
+    pages++;
     try {
-      const { empty } = await loadPage(page, buildPageUrl(baseUrl, (pageNumber - 1) * pageSize));
+      const { empty } = await loadPage(page, buildPageUrl(baseUrl, (pageNumber - 1) * pageSize), { expectCards });
       const products = empty ? [] : await extractProducts(page);
       ingest(products, pageNumber, baseUrl);
       collected += products.length;
@@ -494,11 +717,25 @@ async function scrapeListing(page, baseUrl, ingest, workerId = '') {
       }
       if (pageNumber < totalPages) await politeGap();
     } catch (e) {
+      if (e instanceof FatalScrapeError) throw e;
       console.error(`${tag}  ${campaign} page ${pageNumber} failed: ${e.message}`);
+      if (e.emptyBeforeTotal) {
+        // The rest of the listing is past this page: count it all as lost
+        // rather than fetch more pages that will read empty too.
+        const lostPages = totalPages - pageNumber + 1;
+        failedPages.push({ page: pageNumber, error: e.message, lostPages });
+        pages += lostPages - 1;
+        break;
+      }
+      failedPages.push({ page: pageNumber, error: e.message });
     }
   }
   console.log(`${tag}  ${campaign}: done (${collected} cards visited)`);
-  return { url: baseUrl, total, collected };
+  return {
+    url: baseUrl, total, collected, pages,
+    ...(failedPages.length ? { failedPages } : {}),
+    ...(capped ? { capped } : {}),
+  };
 }
 
 // Split a promo *category* URL (`…/<algo>-promocion/F-…/c`) into its category
@@ -525,10 +762,13 @@ function promoCategorySegments(url) {
 // FULL catalog rather than offers, so only `-promocion` slugs qualify.
 async function discoverCampaignUrls(page, hubUrl) {
   console.log(`Discovering campaigns from ${hubUrl}`);
-  await page.goto(hubUrl, { waitUntil: 'networkidle2', timeout: NAV_TIMEOUT_MS });
-  await sleep(2000);
-  await autoScroll(page);
-  await sleep(1500);
+  // Same status check, retries, cool-down and block handling as every listing
+  // page: one 5xx here used to lose the whole day.
+  await navigate(page, hubUrl, async () => {
+    await sleep(2000);
+    await autoScroll(page);
+    await sleep(1500);
+  });
   const links = await page.evaluate((origin) => {
     const seen = new Set();
     for (const a of document.querySelectorAll('a[href]')) {
@@ -596,18 +836,29 @@ async function newWorkerPage(browser) {
 // drop them (they already filter on that flag). Only a definitive 200-not-on-/p
 // hides a product; a non-200 or a network error leaves it visible — we never
 // hide a real offer on an inconclusive check (rate limiting just hides fewer).
+// But every inconclusive check is a product shown unfiltered, so they are
+// counted (`inconclusive`, judged by assessHealth), and a chunk with no
+// conclusive answer at all (a block, an outage) stops the checking: the rest
+// are counted inconclusive rather than asked into a wall.
 async function verifyAccessibility(browser, products) {
   const targets = products.filter((p) => p.url);
-  if (!targets.length) return { checked: 0, dead: 0 };
+  if (!targets.length) return { checked: 0, dead: 0, inconclusive: 0 };
   const { page, close } = await newWorkerPage(browser);
   let dead = 0;
+  let inconclusive = 0;
   try {
     await page.setCookie({ name: 'salepoint', value: SALEPOINT, domain: '.carrefour.es', path: '/' });
     // fetch() needs a same-origin document for the store cookies to apply.
-    await page.goto(`${ORIGIN}/supermercado`, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+    // Same retries and block handling as every listing; if it still can't be
+    // opened, the run fails rather than publish an unchecked catalogue.
+    await navigate(page, `${ORIGIN}/supermercado`, async () => {}, { waitUntil: 'domcontentloaded' })
+      .catch((e) => {
+        if (e instanceof FatalScrapeError) throw e;
+        throw new FatalScrapeError(`store check could not open carrefour.es (${e.message}), not publishing an unchecked catalogue`);
+      });
     for (let start = 0; start < targets.length; start += VERIFY_CHUNK) {
       const slice = targets.slice(start, start + VERIFY_CHUNK);
-      const deadIdx = await page.evaluate(async (urls, conc, timeoutMs) => {
+      const res = await page.evaluate(async (urls, conc, timeoutMs) => {
         const check = async (u) => {
           const ac = new AbortController();
           const timer = setTimeout(() => ac.abort(), timeoutMs);
@@ -618,20 +869,32 @@ async function verifyAccessibility(browser, products) {
           } catch { return null; } finally { clearTimeout(timer); }
         };
         const hits = [];
+        let unsure = 0;
         let i = 0;
         const worker = async () => {
-          while (i < urls.length) { const idx = i++; if ((await check(urls[idx])) === true) hits.push(idx); }
+          while (i < urls.length) {
+            const idx = i++;
+            const v = await check(urls[idx]);
+            if (v === true) hits.push(idx); else if (v === null) unsure++;
+          }
         };
         await Promise.all(Array.from({ length: Math.min(conc, urls.length) }, worker));
-        return hits;
+        return { hits, unsure };
       }, slice.map((p) => p.url), VERIFY_CONCURRENCY, HEAD_TIMEOUT_MS);
-      for (const idx of deadIdx) { slice[idx].accessible = false; dead++; }
-      console.log(`  verified ${Math.min(start + VERIFY_CHUNK, targets.length)}/${targets.length} · ${dead} not in store`);
+      for (const idx of res.hits) { slice[idx].accessible = false; dead++; }
+      inconclusive += res.unsure;
+      console.log(`  verified ${Math.min(start + VERIFY_CHUNK, targets.length)}/${targets.length} · ${dead} not in store · ${inconclusive} inconclusive`);
+      if (res.unsure === slice.length) {
+        const rest = targets.length - (start + slice.length);
+        console.error(`  no conclusive store check in the last ${slice.length}: stopping, ${rest} left unchecked`);
+        inconclusive += rest;
+        break;
+      }
     }
   } finally {
     await close();
   }
-  return { checked: targets.length, dead };
+  return { checked: targets.length, dead, inconclusive };
 }
 
 // Drain a queue of campaign listing URLs across a pool of worker pages, feeding
@@ -655,8 +918,10 @@ async function scrapeCampaigns(browser, urls, ingest, summaries, workers, label 
         try {
           summaries.push(await scrapeListing(page, u, ingest, tag));
         } catch (e) {
+          if (e instanceof FatalScrapeError) throw e;
           console.error(`${tag ? `[w${tag}] ` : ''}campaign ${u} failed: ${e.message}`);
-          summaries.push({ url: u, error: e.message });
+          // Lost on its first page: that page counts as a lost page too.
+          summaries.push({ url: u, error: e.message, pages: 1, failedPages: [{ page: 1, error: e.message }] });
         }
         if (queue.length) await politeGap();
       }
@@ -673,19 +938,27 @@ async function scrapeCampaigns(browser, urls, ingest, summaries, workers, label 
 // promos ("50% que vuelve", "super precio", "2ª unidad", "30%", …) are missed —
 // they live on `…/s` pages the hub never links. But every product carries a
 // promo badge that DOES link its campaign, so we harvest those `/s` URLs from
-// the products already scraped and walk the ones not yet covered. Skip `3x2`
-// (its `/g` campaign is comprehensive) and `envio-gratis` (a shipping perk, not
-// a discount). Same `/s` page structure as `/g`, so scrapeListing handles them.
-function discoverPromoCampaignsFromProducts(products, alreadyScraped = []) {
+// the products already scraped and walk the ones not yet covered. Skip
+// `envio-gratis` (a shipping perk, not a discount). Skip `3x2` too while its
+// `/g` campaign covers it, but not once a listing holding 3x2 products hit the
+// result cap (`cappedUrls`, see MAX_LISTING_RESULTS): there are more 3x2 offers
+// than the cap (2010 on 2026-12-04, 930 of them via the 3x2 `/g`), so the
+// truncated tail is reachable only through the badge's own `/s` pages.
+// Same `/s` page structure as `/g`, so scrapeListing handles them.
+function discoverPromoCampaignsFromProducts(products, alreadyScraped = [], cappedUrls = []) {
   const done = new Set(alreadyScraped);
-  const skipSlugs = new Set(['3x2', 'envio-gratis']);
+  const capped = new Set(cappedUrls);
+  const slugOf = (u) => { try { return new URL(u).pathname.split('/')[2]; } catch { return null; } };
+  const truncatedSlugs = new Set(products
+    .filter((p) => p.promo?.campaignUrl && (p.sourceUrls ?? [p.sourceUrl]).some((u) => capped.has(u)))
+    .map((p) => slugOf(p.promo.campaignUrl)));
+  const skipSlugs = new Set(['envio-gratis', ...(truncatedSlugs.has('3x2') ? [] : ['3x2'])]);
   const found = new Set();
   for (const p of products) {
     const cu = p.promo?.campaignUrl;
     if (!cu || !isListingKind(cu, 's') || done.has(cu) || found.has(cu)) continue;
-    let slug;
-    try { slug = new URL(cu).pathname.split('/')[2]; } catch { continue; }
-    if (skipSlugs.has(slug)) continue;
+    const slug = slugOf(cu);
+    if (!slug || skipSlugs.has(slug)) continue;
     found.add(cu);
   }
   return [...found];
@@ -694,6 +967,17 @@ function discoverPromoCampaignsFromProducts(products, alreadyScraped = []) {
 // Only run the scrape when invoked directly; when required as a module
 // (e.g. to regenerate the HTML from products.json) just expose the renderer.
 if (require.main === module) (async () => {
+  // Stop at once on a signal: systemd's TimeoutStartSec reaching run.sh's
+  // `docker run --init`, a `docker stop`, a Ctrl-C. Puppeteer's own SIGTERM
+  // handler only closes Chrome and leaves node running on, failing page after
+  // page with a dead browser for as long as the queue lasts (measured: still
+  // going 30 s after SIGTERM). Exiting also kills Chrome (puppeteer's exit hook).
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    process.on(sig, () => {
+      console.error(`fatal: received ${sig}, aborting the scrape`);
+      process.exit(128 + require('os').constants.signals[sig]);
+    });
+  }
   if (!POSTAL_CODE) throw new Error('SCRAPE_POSTAL_CODE is not set (see .env.example)');
   const rawArgs = process.argv.slice(2);
   const force = rawArgs.includes('--force') || ENV_FORCE;
@@ -780,12 +1064,20 @@ if (require.main === module) (async () => {
     // category pages. Carries the bulk of the offers whenever the `/g` wave is
     // between cycles, and overlaps it heavily otherwise (dedup absorbs that).
     await scrapeCampaigns(browser, promoCategoryUrls, ingest, summaries, workers, 'promo category ');
+    // Passes 1 and 2 are the hub listings, judged as their own group (see
+    // HEALTH_LIMITS); in single mode, the one listing.
+    const hubListings = summaries.slice();
 
     // Pass 3 (hub mode) — headline promos reachable only via product badges
     // (`…/s`): "50% que vuelve", "super precio", "2ª unidad", etc. Discover them
     // from the products just scraped and walk the ones the hub didn't list.
     if (isHub) {
-      const promoUrls = discoverPromoCampaignsFromProducts([...seen.values()], [...urls, ...promoCategoryUrls]);
+      const cappedUrls = summaries.filter((s) => s.capped).map((s) => s.url);
+      if (cappedUrls.length) {
+        console.log(`\n${cappedUrls.length} listing(s) hit the ${MAX_LISTING_RESULTS}-result cap (truncated):`);
+        for (const u of cappedUrls) console.log('    ' + u);
+      }
+      const promoUrls = discoverPromoCampaignsFromProducts([...seen.values()], [...urls, ...promoCategoryUrls], cappedUrls);
       if (promoUrls.length) {
         console.log(`\nDiscovered ${promoUrls.length} promo campaign(s) from product badges (…/s)`);
         await scrapeCampaigns(browser, promoUrls, ingest, summaries, workers, 'promo ');
@@ -795,6 +1087,32 @@ if (require.main === module) (async () => {
     // Persist results
     const ordered = [...seen.values()];
 
+    // What the run lost on the way. Judged before the store check, which is
+    // not worth its requests for a scrape that won't be published.
+    const failedCampaigns = summaries.filter((c) => c.error).length;
+    const failedPages = summaries.reduce((n, c) =>
+      n + (c.failedPages || []).reduce((k, f) => k + (f.lostPages || 1), 0), 0);
+    const health = {
+      complete: failedCampaigns === 0 && failedPages === 0,
+      products: { collected: ordered.length, min: isHub ? HEALTH_LIMITS.minProductsHub : 1 },
+      hubListings: {
+        attempted: hubListings.length,
+        failed: hubListings.filter((c) => c.error).length,
+        empty: hubListings.filter((c) => c.empty).length,
+      },
+      campaigns: { attempted: summaries.length, failed: failedCampaigns },
+      pages: { attempted: summaries.reduce((n, c) => n + (c.pages || 0), 0), failed: failedPages },
+      retries: runStats.retries,
+      blocked: runStats.blocked,
+      limits: HEALTH_LIMITS,
+    };
+    console.log(`\nhealth: ${ordered.length} products · ${health.hubListings.failed}/${health.hubListings.attempted} hub listings, ${failedCampaigns}/${health.campaigns.attempted} campaigns and ${failedPages}/${health.pages.attempted} listing pages failed · ${health.retries} retries · ${health.blocked} blocked responses`);
+    const refuseIfUnhealthy = () => {
+      const problems = assessHealth(health);
+      if (problems.length) throw new FatalScrapeError(`scrape too incomplete to publish, wrote nothing: ${problems.join('; ')}`);
+    };
+    refuseIfUnhealthy();
+
     // Grids list the national catalog; some products aren't in the target store
     // and would open as dead links (redirect to their category). Flag those so
     // the outputs drop them. products.json keeps every product (with the flag)
@@ -803,7 +1121,9 @@ if (require.main === module) (async () => {
     if (STORE_ID) {
       console.log('\nVerifying product links against store…');
       verif = await verifyAccessibility(browser, ordered);
-      console.log(`✓ verified ${verif.checked} links · ${verif.dead} not available in store (hidden)`);
+      console.log(`✓ verified ${verif.checked} links · ${verif.dead} not available in store (hidden) · ${verif.inconclusive} inconclusive (shown)`);
+      health.verify = { checked: verif.checked, hidden: verif.dead, inconclusive: verif.inconclusive };
+      refuseIfUnhealthy();
     } else {
       console.log('\nSCRAPE_STORE_ID unset — skipping the store availability check');
     }
@@ -818,6 +1138,7 @@ if (require.main === module) (async () => {
       scrapedAt: new Date().toISOString(),
       sourceUrl: baseUrl,
       hubMode: isHub,
+      health,
       campaigns: summaries,
       reportedTotal,
       collected: ordered.length,
@@ -845,12 +1166,17 @@ if (require.main === module) (async () => {
     console.log(`✓ saved HTML   → ${htmlPath} (${visible.length} products, ${kb(htmlPath)} KB)`);
     console.log(`✓ saved AI     → ${aiPath} (${ai.products.length} products, ${ai.promos.length} promos, ${kb(aiPath)} KB)`);
     console.log(`✓ saved report → ${reportPath} (${kb(reportPath)} KB)`);
+    if (!health.complete) {
+      console.log(`⚠ incomplete: ${failedPages} listing pages / ${failedCampaigns} campaigns failed (within the limits; noted on the page and in products.json "health")`);
+    }
   } finally {
     await browser.close();
   }
 })().catch((e) => {
-  console.error('fatal:', e);
+  // A known reason to stop is one plain line, and the last one in the log.
+  if (e instanceof FatalScrapeError) console.error(`fatal: ${e.message}`);
+  else console.error('fatal:', e);
   process.exit(1);
 });
 
-module.exports = { renderHtml };
+module.exports = { renderHtml, assessHealth, verifyAccessibility, escapeHtml, httpsUrl, safeColor };

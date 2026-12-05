@@ -37,7 +37,13 @@ STAGE="$DEST_DIR/.incoming"
 # the unit finishes — taking any session riding it down with exit 255 and no
 # message (mux clients report that only at debug level). ControlPath=none gives
 # each call its own connection; BatchMode keeps an unattended run from prompting.
-ssh() { command ssh -o ControlPath=none -o BatchMode=yes "$@"; }
+# ConnectTimeout gives up on an unreachable host after 20 s, and the
+# ServerAlive pair drops a connection that stops answering after ~60 s,
+# instead of either hanging until the unit's 2-hour timeout.
+ssh() {
+  command ssh -o ControlPath=none -o BatchMode=yes \
+    -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$@"
+}
 
 ssh "$DEST_HOST" "rm -rf '$STAGE' && mkdir -p '$STAGE'"
 tar -C "$OUT" -czf - "${FILES[@]}" | ssh "$DEST_HOST" "tar -C '$STAGE' -xzf -"
