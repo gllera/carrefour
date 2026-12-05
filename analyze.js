@@ -14,16 +14,20 @@
 //   node analyze.js [products.json] [outBase]
 //     → writes <outBase>.ai.json and <outBase>.report.md
 //
-// SCHEMA = 'carrefour-ai/1'. effectiveDiscountPct is an ESTIMATE; cashback
-// coupons ("que vuelve" / "en Cupón") are deferred (returned on a later
-// purchase), flagged with deferred:true. See PROMO_RULES.
+// SCHEMA = 'carrefour-ai/2' (/1 gave deferred offers an effectiveDiscountPct,
+// typed ChequeAhorro offers `stacking`, and shared one validity per badge
+// title). effectiveDiscountPct is an ESTIMATE of the
+// immediate discount once the offer's condition is met. Deferred offers
+// (coupons for a later purchase, ChequeAhorro accumulation) carry
+// deferred:true and deferredValuePct instead, never effectiveDiscountPct.
+// See classifyPromo.
 
 const fs = require('fs');
 
-const SCHEMA = 'carrefour-ai/1';
+const SCHEMA = 'carrefour-ai/2';
 
-// Comparable units Carrefour prices by (€/kg, €/l, …) — drives both the LLM
-// notes and the per-unit report sections.
+// Comparable units products are normalized to (€/kg, €/l, …) — drives both the
+// LLM notes and the per-unit report sections. See parseUnitPrice.
 const UNITS = ['kg', 'l', 'ud', 'lavado', 'm'];
 
 // Single source of the "hidden product" rule: products flagged accessible:false
@@ -33,109 +37,113 @@ const isVisible = (p) => p.accessible !== false;
 
 const kb = (p) => Math.round(fs.statSync(p).size / 1024);
 
+// Accent-free lowercase. scrape.js injects this function's source into the HTML
+// page's script, so it must stay self-contained (no outside references).
+const stripAccents = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+
+const round1 = (v) => Math.round(v * 10) / 10;
+const round2 = (v) => v == null ? null : Math.round(v * 100) / 100;
+const num = (s) => parseFloat(String(s).replace(',', '.'));
+const fmtNum = (v) => String(v).replace('.', ',');
+
 // ---------------------------------------------------------------------------
-// Promo classification. Carrefour shows ~13 distinct badge titles; each maps to
-// a discount semantics. effPct is the effective immediate discount when the
-// offer's basis is met (e.g. "2ª unidad -50%" = pay 1.5× for 2 = 25% off the
-// pair). Cashback coupons are marked deferred — the value comes back later, so
-// it is NOT an immediate price cut. Titles not in the table fall through to the
-// regex heuristics in classifyPromo(), so future badges still classify.
-// "2ª unidad -N%" and "NxM" badges are NOT tabled: the heuristics below compute
-// them for any percentage/ratio, so tabling common variants would only create a
-// second copy of the same math.
+// Promo classification. A badge title alone is not enough: themed badges
+// ("Air Fryer", "Innovación") cover several mechanics, and the same title can
+// carry different conditions ("5€ dto." with a 15 € or a 30 € minimum spend).
+// So the mechanics are read from the description first and the title second;
+// PROMO_RULES only covers badges whose description says nothing.
+//
+// effPct is the immediate discount on the qualifying purchase once the
+// condition is met (e.g. "2ª unidad -50%": pay 1.5 for 2 = 25 % off the pair).
+// Offers paid back later (a coupon for the next purchase, or money accumulated
+// in the ChequeAhorro) are deferred: they get deferredValuePct, never effPct.
 const PROMO_RULES = {
-  '50% que vuelve':   { type: 'cashback-coupon', effPct: 50, basis: 'cupón próxima compra', deferred: true },
-  '50% en Cupón':     { type: 'cashback-coupon', effPct: 50, basis: 'cupón', deferred: true },
-  '20% en Cupón':     { type: 'cashback-coupon', effPct: 20, basis: 'cupón', deferred: true },
-  '-10% Acumulación': { type: 'stacking',        effPct: 10, basis: 'acumulación en cupón', deferred: true },
   'XXL Ahorro':       { type: 'bulk' },
   'Precio Imbatible': { type: 'price-flag' },
   'Super Precio':     { type: 'price-flag' },
-  'Envío Gratis':     { type: 'shipping' },
   'Lote':             { type: 'bundle' },
   'Air Fryer':        { type: 'themed' },
+  'Innovación':       { type: 'themed' },
 };
 
-function classifyPromo(title) {
+const DATE = String.raw`(\d{2}\/\d{2}\/\d{4})`;
+const AMOUNT = String.raw`(\d+(?:[.,]\d+)?)`;
+
+function classifyPromo(title, description) {
   if (!title) return null;
+  const t = stripAccents(title);
+  const d = stripAccents(description).replace(/\s+/g, ' ');
+  const td = `${t} ${d}`;
+  const online = /exclusivo online/.test(d) ? ' (solo online)' : '';
+  const pctIn = (s) => { const m = s.match(/(\d+)\s*%/); return m ? +m[1] : null; };
+  let m;
+
+  // Deferred: the saving is accumulated in the ChequeAhorro ("2x1 Acumula",
+  // "-20% Acumulación ChequeAhorro"). Carrefour's "Acumula/Acumulación" badges
+  // always mean ChequeAhorro, even when the description omits the word.
+  if (/chequeahorro|acumula/.test(td)) {
+    if (/\b2\s*x\s*1\b/.test(t) || /ahorra la segunda/.test(d)) {
+      return { type: 'chequeahorro', deferred: true, deferredValuePct: 50, minQty: 2,
+        basis: 'al comprar 2 uds, el precio de la de menor importe se acumula en el ChequeAhorro' };
+    }
+    const pct = pctIn(t) ?? pctIn(d);
+    return { type: 'chequeahorro', deferred: true, ...(pct != null ? { deferredValuePct: pct } : {}),
+      basis: `el ${pct != null ? `${pct} % ` : ''}se acumula en el ChequeAhorro${online}` };
+  }
+  // Deferred: a coupon for a later purchase ("20% en Cupón", "50% que vuelve").
+  if (/cupon|vuelve/.test(td)) {
+    const pct = pctIn(t) ?? pctIn(d);
+    return { type: 'cashback-coupon', deferred: true, ...(pct != null ? { deferredValuePct: pct } : {}),
+      basis: 'cupón para una compra posterior' };
+  }
+  // "Te descontamos 5€ por la compra de 15€": immediate, best case at the threshold.
+  if ((m = d.match(new RegExp(String.raw`descontamos ${AMOUNT}\s*€ por (?:la )?compra (?:minima )?de ${AMOUNT}\s*€`)))) {
+    const [off, minSpend] = [num(m[1]), num(m[2])];
+    return { type: 'spend-threshold', effPct: round1((off / minSpend) * 100), minSpend,
+      basis: `${fmtNum(off)} € menos al gastar ${fmtNum(minSpend)} € en estos productos${online}` };
+  }
+  // "2ª unidad -70%" / "3ª unidad -50%": the Nth unit at -X% → X/N off the lot.
+  const nth = d.match(/compra (\d+) unidades.*?descontamos el (\d+)\s*% en la (\d+)/);
+  if (nth || (m = t.match(/(\d+)\s*[ªºa]?\s*unidad\s*-?\s*(\d+)\s*%/))) {
+    const [n, pct] = nth ? [+nth[3], +nth[2]] : [+m[1], +m[2]];
+    if (n >= 2) {
+      return { type: n === 2 ? 'second-unit' : 'nth-unit', effPct: round1(pct / n), minQty: n,
+        basis: `al comprar ${n} uds (-${pct} % en la ${n}ª)` };
+    }
+  }
+  // "3x2": buy N, pay M → (N-M)/N off.
+  const nxm = d.match(/compra (\d+) unidades.*?paga solo (\d+)/) || t.match(/\b(\d+)\s*x\s*(\d+)\b/);
+  if (nxm && +nxm[1] > +nxm[2]) {
+    const [n, k] = [+nxm[1], +nxm[2]];
+    return { type: 'multibuy', effPct: round1(((n - k) / n) * 100), minQty: n, basis: `al comprar ${n} uds pagas ${k}` };
+  }
+  // "Comprando 2, -25%": X % off every unit when buying N.
+  if ((m = td.match(/comprando (\d+)\s*,?\s*-\s*(\d+)\s*%/))) {
+    return { type: 'multibuy-percent', effPct: +m[2], minQty: +m[1], basis: `-${m[2]} % al comprar ${m[1]} uds` };
+  }
+  // "Comprando 2 …, regalo de …": a free item, value unknown.
+  if (/regalo/.test(d)) {
+    const n = (m = d.match(/comprando (\d+)/)) ? +m[1] : null;
+    return { type: 'bundle', ...(n ? { minQty: n } : {}), basis: n ? `regalo al comprar ${n} uds` : 'regalo' };
+  }
+  // "Comprando 2 …, la unidad sale a 9,71€": the discount depends on the
+  // product's own price, so buildAiPayload computes effPct per product.
+  if ((m = d.match(new RegExp(String.raw`comprando (\d+)\b.*?sale a ${AMOUNT}\s*€`)))) {
+    const [n, deal] = [+m[1], num(m[2])];
+    return { type: 'multibuy-price', minQty: n, dealUnitPrice: deal, basis: `cada ud. sale a ${m[2]} € al comprar ${n}` };
+  }
+  if (/envio gratis|gastos de envio/.test(td)) {
+    const minSpend = (m = d.match(new RegExp(String.raw`compra minima de ${AMOUNT}\s*€`))) ? num(m[1]) : null;
+    const order = (m = d.match(new RegExp(String.raw`pedidos superiores a ${AMOUNT}\s*€`))) && num(m[1]) !== minSpend ? `, pedido mínimo ${m[1]} €` : '';
+    return { type: 'shipping', ...(minSpend != null ? { minSpend } : {}),
+      basis: minSpend != null ? `envío gratis al gastar ${fmtNum(minSpend)} € en estos productos${order}${online}` : 'envío gratis' };
+  }
+  // "15% dto. en estos productos" / bare "-15%": immediate, unconditional.
+  if ((m = d.match(/(\d+)\s*% dto/) || t.match(/^-\s*(\d+)\s*%$/))) return { type: 'percent-off', effPct: +m[1] };
   const exact = PROMO_RULES[title];
   if (exact) return { ...exact };
-  const t = title.toLowerCase();
-  let m;
-  // "2ª unidad -70%" style → effective pct is half the second-unit discount.
-  if ((m = t.match(/2[ªa].*?unidad.*?-?(\d+)\s*%/))) {
-    return { type: 'second-unit', effPct: Math.round(+m[1] / 2), basis: 'al comprar 2 uds' };
-  }
-  // "NxM" multibuy → effective pct = (N-M)/N.
-  if ((m = t.match(/(\d+)\s*x\s*(\d+)/))) {
-    const [n, k] = [+m[1], +m[2]];
-    if (n > k) return { type: 'multibuy', effPct: Math.round(((n - k) / n) * 100), basis: `al comprar ${n} uds` };
-  }
-  // Coupon / cashback wording.
-  if (/cup[oó]n|vuelve/.test(t)) {
-    const pct = (m = t.match(/(\d+)\s*%/)) ? +m[1] : null;
-    return { type: 'cashback-coupon', effPct: pct, basis: 'cupón', deferred: true };
-  }
-  // Bare "-25%" immediate.
   if ((m = t.match(/-\s*(\d+)\s*%/))) return { type: 'percent-off', effPct: +m[1] };
   return { type: 'other' };
-}
-
-// ---------------------------------------------------------------------------
-// Coarse category inference from the product name. catalog/documentType are
-// always "food", so they're useless for grouping — but the name is reliable.
-// First match wins, so order specific phrases before the words they contain
-// (e.g. "tomate frito" as a sauce before "tomate" as a vegetable).
-const CATEGORY_RULES = [
-  // Mascotas and Bebé go first: pet food ("pienso de pollo para perro") and baby
-  // formula ("leche infantil") contain food words that would otherwise land them
-  // in Carne/Lácteos and dodge a category filter for those who don't buy them.
-  ['Mascotas',           ['pienso', 'para perro', 'para perros', 'para gato', 'para gatos', ' perros', ' gatos', 'mascota', 'felix', 'whiskas', 'friskies', 'pedigree', 'purina', 'dentastix']],
-  ['Bebé',               ['infantil', 'papilla', 'potito', 'pañal', 'toallitas bebe', 'bebe ', 'blemil', 'almiron', 'nan optipro', 'nutriben', 'blevit', 'puleva peques']],
-  ['Charcutería',        ['jamon', 'chorizo', 'salchichon', 'fuet', 'embuchado', 'mortadela', 'salami', 'embutido', 'fiambre', 'pate', 'sobrasada', 'cecina', 'lacon', 'chopped']],
-  ['Lácteos y huevos',   ['leche', 'yogur', 'queso', 'mantequilla', 'margarina', ' nata', 'kefir', 'cuajada', 'natillas', 'mascarpone', 'requeson', 'huevo', 'flan']],
-  ['Pescado y marisco',  ['atun', 'merluza', 'salmon', 'bacalao', 'gamba', 'langostino', 'marisco', 'sardina', 'anchoa', 'mejillon', 'pulpo', 'calamar', 'surimi', 'palitos de mar', 'pescado', 'boqueron', 'rape', 'dorada', 'lubina']],
-  ['Carne y aves',       ['pollo', 'cerdo', 'ternera', 'vacuno', 'lomo', 'chuleta', 'salchicha', 'hamburguesa', 'bacon', 'panceta', 'pavo', 'cordero', 'costilla', 'solomillo', 'carne', 'magro', 'butifarra']],
-  ['Frutas y verduras',  ['manzana', 'platano', 'naranja', 'tomate', 'lechuga', 'patata', 'cebolla', 'zanahoria', 'pimiento', 'fresa', 'verdura', 'ensalada', 'pepino', 'calabac', 'brocoli', 'champiñon', 'aguacate', 'mandarina', 'limon', 'pera ', 'uva', 'sandia', 'melon', 'kiwi', 'fruta']],
-  ['Congelados',         ['congelad', 'helado', 'varitas', 'nuggets', 'croqueta']],
-  ['Panadería y bollería', ['pan ', 'pan d', 'bolleria', 'croissant', 'magdalena', 'galleta', 'bizcocho', 'tostada', 'donut', 'napolitana', 'palmera', 'gofre', 'reposteria', 'masa']],
-  ['Cereales y dulces',  ['cereal', 'mermelada', ' miel', 'cacao', 'colacao', 'nesquik', 'chocolate', 'bombon', 'turron', 'caramelo', 'chicle', 'gominola', 'golosina']],
-  ['Aperitivos y snacks', ['patatas fritas', 'snack', 'aperitivo', 'frutos secos', 'almendra', 'nuez', 'nueces', 'cacahuete', 'pistacho', 'aceituna', 'nachos', 'tortitas']],
-  ['Pasta, arroz y legumbres', ['pasta', 'espagueti', 'macarr', 'arroz', 'lenteja', 'garbanzo', 'alubia', 'fideos', 'cuscus', 'quinoa', 'legumbre', 'noodles']],
-  ['Aceite, salsas y condimentos', ['aceite', 'vinagre', 'salsa', 'ketchup', 'mayonesa', 'mostaza', 'tomate frito', 'sofrito', 'caldo', 'especia', 'pimienta', 'oregano', ' sal ']],
-  ['Conservas',          ['conserva', 'esparrago', ' maiz', 'guisante', 'encurtido', 'pepinillo', 'lata de']],
-  // 'cafe ' keeps a trailing space so it matches "café molido" but NOT
-  // "cafeína" (which would steal caffeinated colas from Bebidas).
-  ['Café e infusiones',  ['cafe ', ' te ', 'infusion', 'capsula', 'nescafe', 'manzanilla', 'poleo', 'descafeinado']],
-  ['Bebidas',            ['agua', 'refresco', 'cola', 'cerveza', 'vino', 'zumo', 'tonica', 'bitter', 'sidra', 'vermut', 'ginebra', ' ron ', 'whisky', 'vodka', 'licor', 'cava', 'champan', 'mosto', 'isotonic', 'energetica', 'monster', 'aquarius', 'nestea', 'bebida']],
-  ['Cuidado personal',   ['gel de', 'champu', 'desodorante', 'colonia', 'crema', 'dentifrico', 'pasta de dientes', 'cepillo', 'maquillaje', 'compresa', 'tampon', 'papel higienico', 'jabon', 'cuchilla', 'afeitar', 'higiene', 'corporal', 'facial']],
-  ['Limpieza y hogar',   ['detergente', 'suavizante', 'lejia', 'limpiador', 'friegasuelos', 'lavavajillas', 'bayeta', 'estropajo', 'servilleta', 'bolsa de basura', 'papel de cocina', 'ambientador', 'insecticida', 'fregasuelos', 'limpia']],
-  ['Platos preparados',  ['pizza', 'preparado', 'precocinad', 'lasaña']],
-];
-
-const stripAccents = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
-
-// Keywords normalized once at load — inferCategory runs per product (twice: AI
-// payload + HTML tagging), so normalizing the constant rules inside the loop
-// would redo ~300 string normalizations per call.
-const NORM_RULES = CATEGORY_RULES.map(([cat, kws]) => [cat, kws.map(stripAccents)]);
-
-function inferCategory(name) {
-  const n = ' ' + stripAccents(name) + ' ';
-  for (const [cat, kws] of NORM_RULES) {
-    for (const kw of kws) if (n.includes(kw)) return cat;
-  }
-  return null;
-}
-
-// ---------------------------------------------------------------------------
-// Small parsers.
-const round2 = (v) => v == null ? null : Math.round(v * 100) / 100;
-
-// "3,47 €/l" → "l"; "1,20 €/lavado" → "lavado". Returns null if absent.
-function parseUnit(ppuText) {
-  const m = (ppuText || '').match(/€\s*\/\s*([a-zA-Z]+)/);
-  return m ? m[1].toLowerCase() : null;
 }
 
 // dd/mm/yyyy → yyyy-mm-dd.
@@ -144,19 +152,171 @@ const toIso = (d) => {
   return m ? `${m[3]}-${m[2]}-${m[1]}` : null;
 };
 
-// Pull the offer's validity window from the promo. validUntil holds the end;
-// the description usually carries the full "del DD/MM/YYYY al DD/MM/YYYY" range.
+// The offer's validity window. The badge's validUntil is per product and wins:
+// the description is the campaign's generic text, and a product can leave the
+// offer before the campaign ends (badge "hasta el 05/12" under "del 24/11 al
+// 10/12"). The description supplies the start ("del … al …").
 function parseValidity(promo) {
   if (!promo) return {};
-  const end = toIso(promo.validUntil);
-  const range = (promo.description || '').match(/del\s+(\d{2}\/\d{2}\/\d{4})\s+al\s+(\d{2}\/\d{2}\/\d{4})/i);
-  const validUntil = end || (range ? toIso(range[2]) : null);
+  const desc = promo.description || '';
+  const range = desc.match(new RegExp(String.raw`del\s+${DATE}\s+al\s+${DATE}`, 'i'));
+  const until = desc.match(new RegExp(String.raw`hasta el\s+${DATE}`, 'i'));
+  const validUntil = toIso(promo.validUntil) || (range ? toIso(range[2]) : null) || (until ? toIso(until[1]) : null);
   let validFrom = range ? toIso(range[1]) : null;
-  // Cashback descriptions carry TWO ranges (offer window, then coupon-usage
-  // window); the regex grabs the first. If that start lands after the badge's
-  // end date it's the coupon window, not the offer — drop it (ISO sorts lexically).
+  // Coupon descriptions carry the coupon's redemption window, which starts
+  // after the offer ends: that is not the offer's start (ISO sorts lexically).
   if (validFrom && validUntil && validFrom > validUntil) validFrom = null;
   return { validFrom, validUntil };
+}
+
+// One promos[] entry for a product's promo. Entries are deduplicated on their
+// whole content, so products only share an entry when title, mechanics,
+// validity window and description all match.
+function describePromo(promo, price) {
+  const cls = classifyPromo(promo.title, promo.description) || {};
+  let effPct = cls.effPct;
+  // A product already at or below the deal's unit price saves nothing (the
+  // description usually means another pack size): no discount, not 0 %.
+  if (cls.dealUnitPrice != null) {
+    const pct = price > 0 ? round1((1 - cls.dealUnitPrice / price) * 100) : null;
+    effPct = pct > 0 ? pct : undefined;
+  }
+  const { validFrom, validUntil } = parseValidity(promo);
+  return {
+    title: promo.title,
+    type: cls.type || 'other',
+    ...(effPct != null ? { effectiveDiscountPct: effPct } : {}),
+    ...(cls.deferred ? { deferred: true } : {}),
+    ...(cls.deferredValuePct != null ? { deferredValuePct: cls.deferredValuePct } : {}),
+    ...(cls.basis ? { basis: cls.basis } : {}),
+    ...(cls.minQty != null ? { minQty: cls.minQty } : {}),
+    ...(cls.minSpend != null ? { minSpend: cls.minSpend } : {}),
+    ...(validFrom ? { validFrom } : {}),
+    ...(validUntil ? { validUntil } : {}),
+    ...(promo.description ? { description: promo.description.replace(/\s+/g, ' ').trim() } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Coarse category inference from the product name. catalog/documentType are
+// always "food", so they're useless for grouping — but the name is reliable.
+//
+// Keywords match whole words of the accent-free name (each word may take a
+// plural "s" / "es"): "pan" no longer matches "Pantene" or "panceta". A trailing
+// "*" makes a keyword a prefix ("congelad*"); a leading "^" makes it match only
+// at the start of the name.
+//
+// Spanish names lead with the product type ("Gel de ducha … con leche y miel",
+// "Champú … aceite de aguacate"), so within a pass the keyword found earliest
+// in the name wins, the longer keyword on a tie ("tomate frito" over "tomate"),
+// then the earlier category. A word right after "sabor" / "aroma" is a flavour
+// or scent ("Bebida energética sabor plátano"), never the product.
+// Passes run in order; the first pass with a hit decides:
+//   1. priority: pets and babies, whose food words ("pienso de pollo para
+//      perro", "leche infantil") would otherwise land them in Carne/Lácteos;
+//   2. strong: words that only name non-food goods ("champú", "detergente",
+//      "facial", "lavados"), so flavour and scent words ("fresa", "limón",
+//      "aceite de argán") never pull cosmetics or cleaners into food;
+//   3. keywords: everything else;
+//   4. fallback: a size in cl, a can or a bottle is a drink.
+const CATEGORY_RULES = [
+  { cat: 'Mascotas', priority: ['pienso', 'para perro', 'para gato', 'mascota', 'felix', 'whiskas', 'friskies', 'pedigree', 'purina', 'dentastix', 'brekkies', 'catisfactions'] },
+  { cat: 'Bebé', priority: ['infantil', 'papilla', 'potito', 'pañal', 'toallitas bebe', 'bebe', 'blemil', 'almiron', 'nan optipro', 'nutriben', 'blevit', 'puleva peques', 'dodot', 'drynites', 'huggies', 'hero solo', 'pediasure', 'desde 4 meses', 'desde 6 meses', 'desde 8 meses', 'desde 10 meses', 'desde 12 meses', 'leche de continuacion', 'leche de crecimiento'] },
+  { cat: 'Limpieza y hogar',
+    strong: ['detergente', 'suavizante', 'lejia', 'limpia*', 'multiusos', 'friegasuelos', 'fregasuelos', 'lavavajilla', 'bayeta', 'estropajo', 'salvaunas', 'gamuza', 'fregona', 'mopa', 'escoba', 'recogedor', 'bolsa de basura', 'ambientador', 'insecticida', 'antimosquitos', 'colgador wc', 'wc', 'inodoro', 'desatascador', 'desinfectante', 'quitamanchas', 'eliminador de manchas', 'eliminador manchas', 'perfume para la ropa', 'lavados', 'pila', 'papel higienico', 'papel de cocina', 'rollo de cocina', 'servilleta', 'pañuelo', 'papel de aluminio', 'papel aluminio', 'film transparente', 'abrillantador', 'antical', 'baliza'],
+    keywords: ['fairy', 'finish', 'ariel', 'skip', 'mimosin', 'don limpio', 'bref', 'somat', 'wipp', 'dixan', 'norit', 'lenor', 'vernel', 'glade', 'air wick', 'spontex', 'vileda', 'scottex', 'colhogar', 'renova', 'kh7', 'cillit bang', 'ajax', 'asevi', 'sanytol', 'energizer', 'duracell', 'varta'] },
+  { cat: 'Cuidado personal',
+    strong: ['gel de ducha', 'gel de baño', 'gel ducha', 'gel de afeitado', 'gel de masaje', 'gel limpiador', 'gel intimo', 'gel hidratante', 'gel ultra hidratante', 'gel de manos', 'gel fijador', 'limpiador facial', 'espuma limpiadora', 'champu', 'acondicionador', 'mascarilla', 'serum', 'tinte', 'coloracion', 'colorante permanente', 'laca', 'espuma de afeitar', 'after shave', 'aftershave', 'desodorante', 'antitranspirante', 'roll on', 'dentifrico', 'pasta de dientes', 'pasta dental', 'enjuague bucal', 'colutorio', 'cepillo dental', 'cepillo de dientes', 'hilo dental', 'protesis dental', 'colonia', 'eau de toilette', 'eau de parfum', 'perfume', 'crema hidratante', 'crema facial', 'crema corporal', 'crema de manos', 'crema de pies', 'crema de dia', 'crema de noche', 'crema antiarrugas', 'crema de peinar', 'crema depilatoria', 'crema solar', 'crema de afeitado', 'protector solar', 'bronceador', 'aftersun', 'leche corporal', 'leche limpiadora', 'leche solar', 'aceite capilar', 'aceite corporal', 'aceite facial', 'aceite limpiador', 'aceite de masaje', 'aceite diario', 'aceite en crema', 'aceite pre', 'elixir', 'capilar', 'facial', 'corporal', 'cabello', 'pelo', 'barba', 'piel sensible', 'piel seca', 'piel normal', 'piel grasa', 'piel mixta', 'contorno de ojos', 'contorno ojos', 'ojeras', 'desmaquillante', 'desmaquillador', 'micelar', 'jabon', 'lubricante', 'preservativo', 'protegeslip', 'salvaslip', 'compresa', 'tampon', 'incontinencia', 'braguitas', 'maquinilla', 'cuchilla', 'afeitar', 'afeitado', 'depilatori*', 'maquillaje', 'pintalabios', 'labial', 'rimel', 'esmalte de uñas', 'quitaesmalte', 'bastoncillos', 'peine', 'antiarrugas', 'anti arrugas', 'antiedad', 'anti edad', 'antimanchas', 'anti manchas', 'antiflacidez', 'anti flacidez', 'anticaida', 'antiencrespamiento', 'retinol', 'hialuronico', 'sin aclarado', 'spf', 'tratamiento intensivo', 'higiene intima', 'borrador de bolsas', 'recortadora', 'depiladora'],
+    keywords: ['gel', 'espuma', 'hidratante', 'locion', 'neceser', 'parche', 'gillette', 'gillettelabs', 'nivea', 'l oreal', 'revitalift', 'pantene', 'garnier', 'herbal essences', 'dove', 'sanex', 'colgate', 'oral b', 'durex', 'evax', 'ausonia', 'tampax', 'gliss', 'tresemme', 'elvive', 'fructis', 'rexona', 'axe', 'veet', 'wilkinson', 'revuele', 'olay'] },
+  { cat: 'Charcutería', keywords: ['jamon', 'chorizo', 'salchichon', 'fuet', 'embuchado', 'lomo embuchado', 'lomo iberico', 'lomo curado', 'mortadela', 'salami', 'salame', 'embutido', 'fiambre', 'pate', 'foie', 'sobrasada', 'cecina', 'lacon', 'chopped', 'paleta', 'guanciale', 'surtido iberico'] },
+  { cat: 'Lácteos y huevos', keywords: ['leche', 'yogur', 'yogurt', 'queso', 'quesito', 'mantequilla', 'margarina', 'nata', 'kefir', 'cuajada', 'natillas', 'mascarpone', 'requeson', 'huevo', 'flan', 'bifidus', 'skyr', 'postre lacteo', 'mousse', 'arroz con leche', 'crema inglesa', 'crema de queso', 'crema de untar', 'preparado de soja', 'postre de soja', 'batido', 'actimel', 'activia', 'petit suisse', 'philadelphia', 'burrata', 'mozzarella'] },
+  { cat: 'Pescado y marisco', keywords: ['atun', 'bonito', 'merluza', 'salmon', 'bacalao', 'gamba', 'gambon', 'langostino', 'marisco', 'sardina', 'sardinilla', 'anchoa', 'mejillon', 'almeja', 'berberecho', 'navaja', 'vieira', 'cigala', 'bogavante', 'centollo', 'buey de mar', 'pulpo', 'calamar', 'chipiron', 'chopiron', 'sepia', 'surimi', 'palitos de mar', 'pescado', 'boqueron', 'rape', 'dorada', 'lubina', 'corvina', 'lenguado', 'trucha', 'caballa', 'melva', 'huevas', 'caviar', 'bocas y pechos', 'pescanova', 'langosta', 'cola de rape', 'cola de langosta', 'lomo de merluza', 'lomo de bacalao', 'lomo de salmon', 'lomo de atun', 'solomillo de salmon', 'solomillo de atun', 'barrita de surimi', 'carne de vieira', 'carabinero', 'pota'] },
+  { cat: 'Carne y aves', keywords: ['pollo', 'cerdo', 'ternera', 'vacuno', 'añojo', 'buey', 'vaca', 'lomo', 'chuleta', 'salchicha', 'hamburguesa', 'burger', 'bacon', 'panceta', 'pavo', 'cordero', 'costilla', 'solomillo', 'carne', 'magro', 'butifarra', 'pato', 'muslo', 'contramuslo', 'pechuga', 'alitas', 'entrecot', 'cadera', 'babilla', 'secreto iberico', 'presa iberica', 'pluma iberica', 'estofado', 'rabo', 'conejo', 'codorniz', 'cochinillo', 'lechazo', 'cabrito', 'san jacobo', 'cordon bleu', 'escalope', 'preparado de carne'] },
+  { cat: 'Frutas y verduras', keywords: ['manzana', 'platano', 'naranja', 'tomate', 'lechuga', 'patata', 'cebolla', 'cebolleta', 'zanahoria', 'pimiento', 'fresa', 'verdura', 'ensalada', 'pepino', 'calabacin', 'calabaza', 'brocoli', 'coliflor', 'champiñon', 'seta', 'aguacate', 'mandarina', 'clementina', 'limon', 'pera', 'uva', 'sandia', 'melon', 'kiwi', 'fruta', 'mango', 'piña', 'alcachofa', 'lombarda', 'repollo', 'espinaca', 'acelga', 'puerro', 'berenjena', 'judias verdes', 'judia verde', 'canonigo', 'rucula', 'granada', 'caqui', 'arandano', 'frambuesa', 'melocoton', 'ciruela', 'cereza'] },
+  { cat: 'Congelados', keywords: ['congelad*', 'ultracongelad*', 'helado', 'bombon helado', 'varitas', 'nuggets', 'croqueta', 'peskitos', 'fingers', 'patatas prefritas'] },
+  { cat: 'Panadería y bollería', keywords: ['pan', 'pan de molde', 'bolleria', 'bollo', 'bollito', 'croissant', 'cruasan', 'magdalena', 'galleta', 'bizcocho', 'tostada', 'tosta', 'biscote', 'donut', 'napolitana', 'palmera', 'gofre', 'masa', 'hojaldre', 'vol au vent', 'tartaleta', 'berlina', 'bagel', 'brioche', 'panettone', 'pandoro', 'baguette', 'chapata', 'picos', 'regaña', 'colines', 'tortilla de trigo', 'tortilla mexicana', 'tortilla integral', 'tortilla de maiz', 'wrap', 'churro', 'porras', 'ensaimada', 'roscon', 'sobao', 'muffin', 'tarta', 'coulant'] },
+  { cat: 'Cereales y dulces', keywords: ['cereal', 'muesli', 'granola', 'copos de avena', 'avena', 'mermelada', 'confitura', 'miel', 'cacao', 'crema de cacao', 'crema de chocolate', 'colacao', 'cola cao', 'nesquik', 'chocolate', 'chocolatina', 'bombon', 'turron', 'polvoron', 'mantecado', 'marquesa', 'torta imperial', 'pastel de yema', 'mazapan', 'peladilla', 'barquillo', 'calendario de adviento', 'nevadito', 'caramelo', 'chicle', 'gominola', 'golosina', 'regaliz', 'nocilla', 'nutella', 'barrita', 'kinder', 'ferrero'] },
+  { cat: 'Aperitivos y snacks', keywords: ['patata frita', 'snack', 'aperitivo', 'frutos secos', 'almendra', 'nuez', 'nueces', 'cacahuete', 'crema de cacahuete', 'pistacho', 'avellana', 'anacardo', 'pipas', 'semillas', 'aceituna', 'nachos', 'tortitas', 'crackers', 'patata chip', 'chips', 'cortezas', 'bocabits', 'palomitas', 'kikos', 'canape', 'matutano', 'cheetos'] },
+  { cat: 'Pasta, arroz y legumbres', keywords: ['pasta', 'espagueti', 'spaghetti', 'macarr*', 'tallarin', 'arroz', 'lenteja', 'garbanzo', 'garbanza', 'alubia', 'judion', 'judia blanca', 'fabes', 'fideo', 'fideua', 'cuscus', 'quinoa', 'legumbre', 'noodles', 'gnocchi', 'gnocchetti', 'fettu*', 'tortellini', 'ravioli', 'mezzelune', 'soja texturizada', 'tofu', 'letritas', 'penne', 'fusilli', 'tagliatelle'] },
+  { cat: 'Aceite, salsas y condimentos', keywords: ['aceite', 'vinagre', 'salsa', 'ketchup', 'mayonesa', 'mostaza', 'tomate frito', 'sofrito', 'caldo', 'especia', 'pimienta', 'oregano', 'sal', 'sazonador', 'chutney', 'guacamole', 'hummus', 'alioli', 'pesto', 'pimenton', 'comino', 'curry', 'azafran', 'trufa rallada'] },
+  { cat: 'Harina, azúcar y repostería', keywords: ['harina', '^azucar', 'edulcorante', 'sacarina', 'levadura', 'gasificante', 'bicarbonato', 'maicena', 'aroma de vainilla', 'gelatina', 'preparado para', 'preparado en polvo', 'tapioca', 'reposteria'] },
+  { cat: 'Conservas', keywords: ['conserva', 'esparrago', 'maiz', 'guisante', 'encurtido', 'pepinillo', 'lata de', 'tomate triturado', 'tomate natural'] },
+  { cat: 'Café e infusiones', keywords: ['cafe', 'te', 'infusion', 'manzanilla', 'poleo', 'tila', 'rooibos', 'boldo', 'valeriana', 'cola de caballo', 'en bolsitas', 'descafeinado', 'nescafe', 'dolce gusto', 'nespresso', 'tassimo', 'capsula', 'capuccino', 'cappuccino', 'espresso', 'achicoria', 'matcha'] },
+  { cat: 'Bebidas', keywords: ['agua', 'refresco', 'cola', 'coca cola', 'pepsi', '7up', 'dr pepper', 'fanta', 'sprite', 'gaseosa', 'ginger ale', 'schweppes', 'kombucha', 'cerveza', 'vino', 'tinto', 'cava', 'champan', 'champagne', 'espumoso', 'lambrusco', 'sangria', 'tinto de verano', 'zumo', 'nectar', 'tonica', 'bitter', 'sidra', 'vermut', 'martini', 'ginebra', 'gin', 'ron', 'whisky', 'whiskey', 'vodka', 'eristoff', 'brandy', 'licor', 'crema de orujo', 'orujo', 'amaretto', 'pacharan', 'tequila', 'mojito', 'combinado', 'mosto', 'isotonic*', 'energetica', 'monster', 'aquarius', 'nestea', 'bebida', 'horchata', 'limonada', 'lemonade', 'royal bliss', 'trina', 'robinsons'] },
+  { cat: 'Platos preparados', keywords: ['pizza', 'minipizza', 'preparado', 'precocinad*', 'lasaña', 'canelon', 'gyoza', 'dumplings', 'bao', 'empanada', 'empanadilla', 'pannini', 'panini', 'piadina', 'piccolinis', 'albondiga', 'gazpacho', 'salmorejo', 'vichyssoise', 'sopa', 'crema de', 'crema natural', 'pure', 'tortilla de patata', 'tortilla con cebolla', 'gratinado', 'rollito', 'paella', 'fabada', 'cocido', 'callos', 'ensaladilla', 'sandwich', 'burrito', 'kebab', 'ensalada de pasta'] },
+];
+const DRINK_FALLBACK = ['cl', 'lata', 'botella'];
+
+// Name / keyword normalizer for matching: accent-free, punctuation → space.
+const normWords = (s) => stripAccents(s).replace(/[^a-z0-9]+/g, ' ').trim();
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Keywords compiled once at load — inferCategory runs per product (twice: AI
+// payload + HTML tagging).
+function compileKeyword(cat, order, kw) {
+  const head = kw.startsWith('^');
+  const prefix = kw.endsWith('*');
+  const core = normWords(kw.replace(/^\^|\*$/g, ''));
+  const words = core.split(' ').map(escapeRe).join('(?:s|es)? ');
+  const re = new RegExp(`${head ? '^' : ''} ${words}${prefix ? '' : '(?:s|es)? '}`, 'g');
+  return { cat, order, re, len: core.length };
+}
+const compilePass = (field) => CATEGORY_RULES.flatMap((r, i) => (r[field] || []).map((kw) => compileKeyword(r.cat, i, kw)));
+const CATEGORY_PASSES = [
+  compilePass('priority'),
+  compilePass('strong'),
+  compilePass('keywords'),
+  DRINK_FALLBACK.map((kw) => compileKeyword('Bebidas', 0, kw)),
+];
+
+const FLAVOUR_BEFORE = / (?:sabor|aroma)(?: (?:a|de))?$/;
+
+// Index of the first match of compiled keyword k in n that isn't a flavour.
+function firstMatch(k, n) {
+  k.re.lastIndex = 0;
+  for (let m; (m = k.re.exec(n)); k.re.lastIndex = m.index + 1) {
+    if (!FLAVOUR_BEFORE.test(n.slice(0, m.index))) return m.index;
+  }
+  return -1;
+}
+
+function inferCategory(name) {
+  const n = ` ${normWords(name)} `;
+  for (const pass of CATEGORY_PASSES) {
+    let best = null;
+    for (const k of pass) {
+      const index = firstMatch(k, n);
+      if (index < 0) continue;
+      if (!best || index < best.index || (index === best.index && (k.len > best.len || (k.len === best.len && k.order < best.order)))) {
+        best = { index, len: k.len, order: k.order, cat: k.cat };
+      }
+    }
+    if (best) return best.cat;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Unit price. Carrefour prices some products per 100 ml / 100 g and eggs per
+// dozen; those are rescaled to €/l, €/kg and €/ud so every unitPrice of one unit
+// is comparable. "3,47 €/l" → { unit: 'l', unitPrice: 3.47 };
+// "0,35 €/100ml" → { unit: 'l', unitPrice: 3.5 }. Returns {} if absent.
+const UNIT_SCALE = {
+  kg: ['kg', 1], kilo: ['kg', 1], g: ['kg', 1000], gr: ['kg', 1000],
+  l: ['l', 1], litro: ['l', 1], ml: ['l', 1000], cl: ['l', 100],
+  ud: ['ud', 1], u: ['ud', 1], unidad: ['ud', 1], docena: ['ud', 1 / 12],
+  lavado: ['lavado', 1], m: ['m', 1],
+};
+function parseUnitPrice(ppuText, pricePerUnit) {
+  const m = (ppuText || '').match(/€\s*\/\s*(\d+(?:[.,]\d+)?)?\s*([a-zA-Z]+)/);
+  if (!m || pricePerUnit == null) return {};
+  const qty = m[1] ? num(m[1]) : 1;
+  const raw = m[2].toLowerCase();
+  const scale = UNIT_SCALE[raw];
+  // An unknown unit keeps its own label (quantity included), so it never mixes
+  // with a known one.
+  if (!scale || !(qty > 0)) return { unit: m[1] ? `${m[1]}${raw}` : raw, unitPrice: round2(pricePerUnit) };
+  return { unit: scale[0], unitPrice: round2((pricePerUnit * scale[1]) / qty) };
 }
 
 const median = (xs) => {
@@ -171,33 +331,26 @@ const median = (xs) => {
 function buildAiPayload(payload) {
   const raw = (payload.products || []).filter((p) => isVisible(p) && (p.name || p.url));
 
-  // Dedupe promos into a lookup table keyed by title (titles are stable and
-  // carry all the semantics we surface). Products reference a promo by index.
-  const promoIndex = new Map(); // title -> id
+  // Dedupe promos into a lookup table; products reference a promo by index.
+  // The key is the entry's whole content (title, mechanics, validity window,
+  // description), so a product never inherits another product's dates or
+  // conditions under a shared title.
+  const promoIndex = new Map(); // entry JSON -> id
   const promos = [];
-  const promoIdFor = (promo) => {
-    if (!promo?.title) return null;
-    if (promoIndex.has(promo.title)) return promoIndex.get(promo.title);
-    const cls = classifyPromo(promo.title) || {};
-    const { validFrom, validUntil } = parseValidity(promo);
+  const promoIdFor = (p) => {
+    if (!p.promo?.title) return null;
+    const entry = describePromo(p.promo, p.price);
+    const key = JSON.stringify(entry);
+    if (promoIndex.has(key)) return promoIndex.get(key);
     const id = promos.length;
-    promos.push({
-      id,
-      title: promo.title,
-      type: cls.type || 'other',
-      ...(cls.effPct != null ? { effectiveDiscountPct: cls.effPct } : {}),
-      ...(cls.deferred ? { deferred: true } : {}),
-      ...(cls.basis ? { basis: cls.basis } : {}),
-      ...(validFrom ? { validFrom } : {}),
-      ...(validUntil ? { validUntil } : {}),
-    });
-    promoIndex.set(promo.title, id);
+    promos.push({ id, ...entry });
+    promoIndex.set(key, id);
     return id;
   };
 
   const products = raw.map((p) => {
-    const promoId = promoIdFor(p.promo);
-    const unit = parseUnit(p.pricePerUnitText);
+    const promoId = promoIdFor(p);
+    const { unit, unitPrice } = parseUnitPrice(p.pricePerUnitText, p.pricePerUnit);
     const discountPct = (p.originalPrice && p.price != null && p.originalPrice > p.price)
       ? Math.round((1 - p.price / p.originalPrice) * 100)
       : null;
@@ -209,8 +362,7 @@ function buildAiPayload(payload) {
       price: round2(p.price),
       ...(p.originalPrice != null ? { wasPrice: round2(p.originalPrice) } : {}),
       ...(discountPct != null ? { discountPct } : {}),
-      ...(unit ? { unit } : {}),
-      ...(p.pricePerUnit != null ? { unitPrice: round2(p.pricePerUnit) } : {}),
+      ...(unit && unitPrice != null ? { unit, unitPrice } : {}),
       ...(category ? { category } : {}),
       ...(promoId != null ? { promo: promoId } : {}),
       url: p.url,
@@ -226,12 +378,18 @@ function buildAiPayload(payload) {
 
   // Per-promo product counts. Reporting a rate per *type* is misleading when a
   // type spans rates (e.g. "2ª unidad -50%" and "-70%" are both second-unit),
-  // so we break down by the individual promo and attach its own count.
+  // so we break down by the individual promo and attach its own count. Entries
+  // of one title stay together (busiest title first) so its variants read as a
+  // group.
   const promoCounts = new Array(promos.length).fill(0);
   for (const p of products) if (p.promo != null) promoCounts[p.promo]++;
+  const titleCounts = new Map();
+  for (const pr of promos) titleCounts.set(pr.title, (titleCounts.get(pr.title) || 0) + promoCounts[pr.id]);
   const promoBreakdown = promos
     .map((pr) => ({ ...pr, count: promoCounts[pr.id] }))
-    .sort((a, b) => b.count - a.count);
+    .sort((a, b) => titleCounts.get(b.title) - titleCounts.get(a.title)
+      || (a.title < b.title ? -1 : a.title > b.title ? 1 : 0)
+      || b.count - a.count || a.id - b.id);
 
   // Cheapest per comparable unit (kg / l / ud / lavado …).
   const byUnit = {};
@@ -278,9 +436,10 @@ function buildAiPayload(payload) {
     currency: 'EUR',
     postalCode: payload.postalCode ?? null,
     notes: [
-      'effectiveDiscountPct in promos[] is an estimate of the immediate discount when the offer basis is met (e.g. buying 2 units).',
-      'Promos with deferred:true (cashback "que vuelve" / "en Cupón") return value on a later purchase — not an immediate price cut.',
-      `unitPrice is Carrefour's €/unit (unit field: ${UNITS.join(', ')}) — use it to compare value across pack sizes.`,
+      'promos[] has one entry per distinct offer: the same badge title can appear several times with different conditions or validity windows. Each product points to its own entry.',
+      'effectiveDiscountPct in promos[] estimates the immediate discount once the offer condition is met (minQty units, or minSpend € spent on the promo products; basis says which). For spend thresholds it is the best case, at exactly minSpend.',
+      'Promos with deferred:true return value on a later purchase (a coupon, or money accumulated in the ChequeAhorro): deferredValuePct is that value, and they have no effectiveDiscountPct because they are not an immediate price cut.',
+      `unitPrice is the price per unit (unit field: ${UNITS.join(', ')}); prices Carrefour shows per 100 g / 100 ml are converted to €/kg and €/l, and per dozen to €/ud, so compare unitPrice only within one unit.`,
       'discountPct is an immediate price cut, present only when a strikethrough original price was shown.',
       'category is inferred from the product name (heuristic); uncategorized products have no category field.',
     ],
@@ -319,16 +478,19 @@ function renderReport(ai) {
   if (s.uncategorized) L.push(`- **Sin categorizar:** ${s.uncategorized}`);
   L.push('');
 
-  // Promociones — broken down per individual badge (not per type), so the
-  // effective discount shown always matches the products it counts.
+  // Promociones — one row per distinct offer (not per type or per title), so
+  // the discount and dates shown always match the products counted.
   L.push(`## Promociones`);
   L.push('');
-  L.push(`| Promoción | Tipo | Productos | Dto. efectivo | Válido hasta | Notas |`);
+  L.push(`| Promoción | Tipo | Productos | Dto. efectivo | Vigencia | Condición |`);
   L.push(`| --- | --- | ---: | ---: | --- | --- |`);
   for (const p of s.promoBreakdown) {
-    const eff = p.effectiveDiscountPct != null ? `${p.effectiveDiscountPct}%` : '—';
-    const note = p.deferred ? 'diferido (cupón)' : (p.basis || '');
-    L.push(`| ${mdEsc(p.title)} | ${mdEsc(p.type)} | ${p.count} | ${eff} | ${p.validUntil || '—'} | ${mdEsc(note)} |`);
+    const eff = p.effectiveDiscountPct != null ? `${fmtNum(p.effectiveDiscountPct)}%` : '—';
+    const when = p.validFrom ? `${p.validFrom} → ${p.validUntil || '—'}` : (p.validUntil ? `hasta ${p.validUntil}` : '—');
+    const note = p.deferred
+      ? `diferido${p.deferredValuePct != null ? ` ${fmtNum(p.deferredValuePct)}%` : ''}: ${p.basis || ''}`
+      : (p.basis || '');
+    L.push(`| ${mdEsc(p.title)} | ${mdEsc(p.type)} | ${p.count} | ${eff} | ${when} | ${mdEsc(note)} |`);
   }
   L.push('');
 
@@ -344,12 +506,14 @@ function renderReport(ai) {
     L.push('');
   }
 
-  // Cheapest per unit.
+  // Cheapest per unit: the known units in their usual order, then any other
+  // unit the summary holds, so the report never drops a group the JSON has.
   L.push(`## Precio por unidad más barato`);
   L.push('');
-  L.push(`_Comparativa de valor por unidad de medida (incluye productos básicos como sal, azúcar o harina)._`);
+  L.push(`_Comparativa de valor por unidad de medida (incluye productos básicos como sal, azúcar o harina). Los precios por 100 g / 100 ml se muestran convertidos a €/kg y €/l._`);
   L.push('');
-  for (const u of UNITS) {
+  const units = [...UNITS, ...Object.keys(s.cheapestPerUnit).filter((u) => !UNITS.includes(u)).sort()];
+  for (const u of units) {
     const arr = s.cheapestPerUnit[u];
     if (!arr?.length) continue;
     L.push(`### €/${u} (${u})`);
@@ -382,7 +546,7 @@ function renderReport(ai) {
   L.push('');
 
   L.push(`---`);
-  L.push(`_Descuentos efectivos estimados; los cupones "que vuelve"/"en Cupón" se devuelven en una compra posterior. Datos públicos de carrefour.es para uso personal._`);
+  L.push(`_Descuentos efectivos estimados, con la condición de la oferta cumplida; los cupones y el ChequeAhorro (diferido) se devuelven en una compra posterior. Datos públicos de carrefour.es para uso personal._`);
   L.push('');
   return L.join('\n');
 }
